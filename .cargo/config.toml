@@ -1,0 +1,6 @@
+# On some Linux setups `pkg-config` comes from Linuxbrew and does not know the
+# system libraries (webkit2gtk-4.1, libsoup, and so on) that Tauri needs.
+# Adding the system .pc folders to the search path fixes that without changing
+# the shell. An existing PKG_CONFIG_PATH in the environment still wins.
+[env]
+PKG_CONFIG_PATH = "/usr/lib/pkgconfig:/usr/share/pkgconfig"
