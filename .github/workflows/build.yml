@@ -19,11 +19,8 @@ jobs:
             platform_name: linux-x64
             args: ''
           - os: macos-latest
-            platform_name: macos-arm64
-            args: '--target aarch64-apple-darwin'
-          - os: macos-13
-            platform_name: macos-x64
-            args: '--target x86_64-apple-darwin'
+            platform_name: macos-universal
+            args: '--target universal-apple-darwin'
           - os: windows-latest
             platform_name: windows-x64
             args: ''
@@ -55,7 +52,7 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.os == 'macos-latest' && 'aarch64-apple-darwin' || matrix.os == 'macos-13' && 'x86_64-apple-darwin' || '' }}
+          targets: ${{ runner.os == 'macOS' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
 
       - name: Cache Rust Build
         uses: Swatinem/rust-cache@v2
