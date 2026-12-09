@@ -36,8 +36,8 @@ If you find a bug or unexpected behavior while using or testing the app:
    - **Expected vs. Actual Behavior.**
    - **Logs / Screenshots:** Attach screenshots, terminal output or the browser console if applicable.
 
-   > [!IMPORTANT]
-   > Never paste an application programming interface key in an issue: the app masks keys in its error messages, keep it that way.
+> [!IMPORTANT]
+> Never paste an application programming interface key in an issue: the app masks keys in its error messages, keep it that way.
 
 ### Suggesting Features
 
