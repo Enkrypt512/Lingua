@@ -19,6 +19,15 @@ const Copy_Shingle: usize = 6;
 const Cancelled: &str = "CANCELLED";
 const Event: &str = "generation-progress";
 
+/// Every selectable question category, in display order.
+const Category_Identifiers: [&str; 5] = [
+    "grammar",
+    "vocabulary",
+    "conjugation",
+    "comprehension",
+    "culture",
+];
+
 // ───────────────────────────── inputs / outputs ─────────────────────────────
 
 /// What the frontend sends to start a generation.
@@ -26,7 +35,9 @@ const Event: &str = "generation-progress";
 #[serde(rename_all = "camelCase")]
 pub struct Generate_Request {
     pub count: u32,
-    pub category: String,
+    /// Question categories the test may use; an empty list means every category.
+    #[serde(default)]
+    pub categories: Vec<String>,
     pub level: String,
     /// Test language code, e.g. `en`, `fr`, `de` (see `src/Languages.ts`).
     #[serde(default)]
@@ -106,7 +117,7 @@ HARD RULES:
 4. The 3 distractors are plausible: same register of language, roughly the same length, grammatically correct. Forbidden: "all of the answers above", absurd answers, duplicates.
 5. Each question tests a different idea, rule or fact from the other questions in the batch.
 6. `explanation`: 1 to 3 sentences that say why the correct answer is right and how the distractors are wrong (pedagogical tone, like a teacher's answer key).
-7. `passage`: a short reading text ONLY when the question depends on it; otherwise an empty string. Follow the passage length given in the request.
+7. `passage`: a reading text ONLY when the question depends on it; otherwise an empty string. Follow the passage length given in the request, counted at roughly 12 words per printed line: a long request needs several developed paragraphs, never a single short paragraph.
 8. `category` is one of the fixed identifiers: grammar, vocabulary, conjugation, comprehension, culture.
 9. `level` is one of A1, A2, B1, B2, C1, C2: your honest CEFR estimate of the question.
 10. No political, sensitive or discriminatory content. No trick questions unrelated to language proficiency.
@@ -117,6 +128,19 @@ Answer ONLY with a single JSON object of the form {"questions": [...]} matching 
 
 fn Default_Passage_Lines() -> u32 {
     3
+}
+
+/// Approximate number of words for a passage of `lines` printed lines.
+fn Passage_Words(lines: u32) -> u32 {
+    lines.saturating_mul(12)
+}
+
+/// True when a passage is far below the requested line count, at 6 words per line.
+fn Passage_Too_Short(q: &Question, lines: u32) -> bool {
+    match &q.passage {
+        Some(passage) => Tokens(passage).len() < (lines as usize * 6).max(20),
+        None => false,
+    }
 }
 
 fn Schema(strict: bool) -> Value {
@@ -457,6 +481,13 @@ fn Build_Prompt_Seeded(
     seed: usize,
 ) -> String {
     let lang = Language_Of(Req);
+    let selected = Selected_Categories(Req);
+    let category_label = Categories_Label(&selected, &lang);
+    let category_heading = if selected.len() == 1 {
+        "Category"
+    } else {
+        "Categories"
+    };
     let mut p = String::new();
     p.push_str(&format!(
         "Write exactly {n} multiple-choice questions (4 options, exactly one correct) in {lang}.\n\
@@ -484,7 +515,8 @@ fn Build_Prompt_Seeded(
         }
     } else if Req.use_notes && !Req.notes.trim().is_empty() {
         p.push_str(&format!(
-            "Category: derived from the source material below (any category setting is ignored).\n\
+            "{category_heading}: {category_label}. Every question must belong to that selection,\n\
+             even though the content comes from the source material below.\n\
              Level: {}.\n\n",
             Level_Label(&Req.level)
         ));
@@ -493,20 +525,26 @@ fn Build_Prompt_Seeded(
              The questions MUST be based on this material and nothing else: test exactly the words,\n\
              phrases, rules or facts it contains. For a translation list, ask for example the meaning\n\
              of the phrase in the test language, its English equivalent, or a fill-in-the-blank sentence using it.\n\
-             Spread the questions across the whole material; never invent content absent from it:\n\n",
+             Spread the questions across the whole material; never invent content absent from it.\n\
+             Skip any note that cannot produce the requested category, and never add an item of\n\
+             another category:\n\n",
         );
         p.push_str(&Req.notes);
         p.push_str("\n\n");
-    } else {
+        let lines = Req.passage_lines.clamp(1, 100);
         p.push_str(&format!(
-            "Category: {}.\n",
-            Category_Label(&Req.category, &lang)
+            "Passage length: when a question has a `passage`, it must be about {lines} printed line{} (roughly {} words). A passage clearly shorter than that is invalid.\n",
+            if lines == 1 { "" } else { "s" },
+            Passage_Words(lines)
         ));
+    } else {
+        p.push_str(&format!("{category_heading}: {category_label}.\n"));
         p.push_str(&format!("Level: {}.\n", Level_Label(&Req.level)));
         let lines = Req.passage_lines.clamp(1, 100);
         p.push_str(&format!(
-            "\nPassage length: when a question has a `passage`, it must be about {lines} line{}.\n",
-            if lines == 1 { "" } else { "s" }
+            "\nPassage length: when a question has a `passage`, it must be about {lines} printed line{} (roughly {} words). A passage clearly shorter than that is invalid.\n",
+            if lines == 1 { "" } else { "s" },
+            Passage_Words(lines)
         ));
     }
 
@@ -521,10 +559,10 @@ fn Build_Prompt_Seeded(
     if retry {
         p.push_str(
             "\nIMPORTANT: your previous answer could not be used: items were rejected because\n\
-             they were invalid, copied the references, or did not follow the format of their\n\
-             category. Do not repeat them: write different items that follow the item format\n\
-             above exactly. Answer with ONLY the requested JSON, no text outside the JSON, no\n\
-             comments.\n",
+             they were invalid, copied the references, were far too short for the requested\n\
+             passage length, or did not follow the format of their category. Do not repeat them:\n\
+             write different items that follow the item format above exactly. Answer with ONLY\n\
+             the requested JSON, no text outside the JSON, no comments.\n",
         );
     }
     p
@@ -687,76 +725,100 @@ fn Is_Exercises(Req: &Generate_Request) -> bool {
     Req.style.eq_ignore_ascii_case("exercises")
 }
 
+/// What one Exercises-style item of `Category` tests, as a verb phrase.
+fn Category_Focus(Category: &str) -> &'static str {
+    match Category {
+        "grammar" => "tests ONE grammar point (agreement, an article, a pronoun, a preposition, a\n\
+             connector, word order…). `text` is a single sentence from an everyday situation with\n\
+             exactly one gap written `___`; the four options are the forms that could fill that gap.",
+        "vocabulary" => "tests ONE word or expression. `text` is a single sentence with exactly\n\
+             one gap written `___`, or a short definition prompt; the four options are words or\n\
+             expressions of the same register, and only one fits the meaning or the situation.",
+        "conjugation" => "tests ONE verb form. `text` is a single sentence with exactly one gap\n\
+             written `___` and the infinitive in brackets, for example « Hier, elle (aller) ___ au\n\
+             marché. »; the four options are conjugated forms of that verb (different persons,\n\
+             tenses or moods).",
+        "culture" => "tests ONE cultural fact about the countries where the test language is\n\
+             spoken: a place, institution, custom, media, historical reference or current event. It\n\
+             is a standalone question that can be answered without any text. The four options are\n\
+             parallel statements.",
+        "comprehension" => "asks what we learn from the document: what someone wants, thinks or\n\
+             proposes, why they act, what the goal or result is, what changed… Do not ask for a\n\
+             word-for-word detail at B1 and above. The four options are parallel statements.",
+        _ => "belongs to one of the selected categories.",
+    }
+}
+
 /// Brief for Exercises style: separate comprehension, grammar, vocabulary and culture items.
 fn Exercises_Block(Req: &Generate_Request, n: usize) -> String {
     let lines = Req.passage_lines.clamp(1, 100);
-    let cat = Deaccent(&Req.category.trim().to_lowercase());
-
-    let focus = match cat.as_str() {
-        "grammar" => "The question tests ONE grammar point (agreement, an article, a pronoun, a\n\
-             preposition, a connector, word order…). `text` is a single sentence from an everyday\n\
-             situation with exactly one gap written `___`; the four options are the forms that\n\
-             could fill that gap."
-            .to_string(),
-        "vocabulary" => "The question tests ONE word or expression. `text` is a single sentence\n\
-             with exactly one gap written `___`, or a short definition prompt; the four options are\n\
-             words or expressions of the same register, and only one fits the meaning or the\n\
-             situation."
-            .to_string(),
-        "conjugation" => "The question tests ONE verb form. `text` is a single sentence with\n\
-             exactly one gap written `___` and the infinitive in brackets, for example « Hier, elle\n\
-             (aller) ___ au marché. »; the four options are conjugated forms of that verb (different\n\
-             persons, tenses or moods)."
-            .to_string(),
-        "culture" => "The question tests ONE cultural fact about the countries where the test\n\
-             language is spoken: a place, institution, custom, media, historical reference or current\n\
-             event. It is a standalone question that can be answered without any text. The four\n\
-             options are parallel statements."
-            .to_string(),
-        "comprehension" => "The question asks what we learn from the document: what someone wants,\n\
-             thinks or proposes, why they act, what the goal or result is, what changed… Do not ask\n\
-             for a word-for-word detail at B1 and above. The four options are parallel statements."
-            .to_string(),
-        _ => "Each question follows the rule of its own category:\n\
-            - comprehension: what we learn from the document: what someone wants, thinks or\n\
-               proposes, why they act, the goal or result, what changed (no word-for-word detail at\n\
-               B1 and above);\n\
-            - grammar: one grammar point (agreement, an article, a pronoun, a preposition, a\n\
-               connector, word order…), asked on a standalone sentence with one gap;\n\
-            - vocabulary: one word or expression, asked on a standalone sentence with one gap or\n\
-               on a short definition prompt;\n\
-            - conjugation: one verb form, asked on a standalone sentence with one gap and the\n\
-               infinitive in brackets.\n\
-             The four options of every item are parallel and fit the same slot."
-            .to_string(),
+    let selected = Selected_Categories(Req);
+    let single = if selected.len() == 1 {
+        Some(selected[0].as_str())
+    } else {
+        None
     };
 
-    let category_rule = match cat.as_str() {
-        "grammar" | "vocabulary" | "conjugation" | "comprehension" | "culture" => {
-            format!("always \"{cat}\" (never another category).")
-        }
-        _ => {
-            let cycle = ["comprehension", "grammar", "vocabulary", "conjugation"];
-            let plan: Vec<&str> = (0..n.max(1)).map(|i| cycle[i % cycle.len()]).collect();
+    let focus = match single {
+        Some(Category) => format!("The question {}", Category_Focus(Category)),
+        None => {
+            let rules: Vec<String> = selected
+                .iter()
+                .map(|Category| format!("- {Category}: {}", Category_Focus(Category)))
+                .collect();
             format!(
-                "follows this order, one per question: {}. Never use another category, and never\n\
-                 make every item \"comprehension\".",
-                plan.join(", ")
+                "Each question tests exactly one of the selected categories:\n{}",
+                rules.join("\n")
             )
         }
     };
 
+    let category_rule = if let Some(Category) = single {
+        format!("always \"{Category}\" (never another category).")
+    } else if selected.len() == Category_Identifiers.len() {
+        let cycle = [
+            "comprehension",
+            "grammar",
+            "vocabulary",
+            "grammar",
+            "conjugation",
+            "vocabulary",
+            "comprehension",
+            "culture",
+        ];
+        let plan: Vec<&str> = (0..n.max(1)).map(|i| cycle[i % cycle.len()]).collect();
+        format!(
+            "follows this order, one per question: {}. Never use another category, and never\n\
+             make every item \"comprehension\". Conjugation is the rarest kind: never more\n\
+             than one item in eight, and never turn a grammar or vocabulary item into a\n\
+             verb-form question.",
+            plan.join(", ")
+        )
+    } else {
+        let plan: Vec<&str> = (0..n.max(1))
+            .map(|i| selected[i % selected.len()].as_str())
+            .collect();
+        format!(
+            "follows this order, one per question: {}. Never use another category, and spread\n\
+             the items as evenly as possible across the selected categories.",
+            plan.join(", ")
+        )
+    };
+
+    let words = Passage_Words(lines);
+    let lines_plural = if lines == 1 { "" } else { "s" };
     let document_shape = format!(
         "A) COMPREHENSION ITEM (category \"comprehension\"): the only kind with a document:\n\
-        - `passage` holds the transcript of a short, authentic-sounding audio extract: a\n\
+        - `passage` holds the transcript of an authentic-sounding audio extract: a\n\
            conversation in a shop, a station or an office; a phone call; a radio news item; an\n\
            interview extract; a voicemail; an advert; a museum or city guide; a podcast extract.\n\
            Vary the type and the situation from item to item.\n\
         - It must sound like natural spoken language from real media: everyday situations, clear\n\
            but idiomatic, no stage directions, no speaker labels, and no “Écoutez le document\n\
            sonore” boilerplate.\n\
-        - Length: about {lines} printed lines (roughly 10-15 words per line), never fewer than\n\
-           three sentences, adapted to the target level.\n\
+        - Length: about {lines} printed line{lines_plural}, roughly {words} words (10-15 words\n\
+           per line). This is a requirement, not a suggestion: several developed paragraphs are\n\
+           needed, never a single short paragraph.\n\
         - `text` asks ONE question about that document, worded like a real exercise item.\n\
         - The four options are parallel statements; exactly one is supported by the document.\n"
     );
@@ -772,10 +834,13 @@ fn Exercises_Block(Req: &Generate_Request, n: usize) -> String {
            l'extrait\"…), and never ask a reading-comprehension question: the item asks about a\n\
            form, a word or a fact, not about what a text says.";
 
-    let shapes = match cat.as_str() {
-        "comprehension" => document_shape,
-        "grammar" | "vocabulary" | "conjugation" | "culture" => standalone_shape.to_string(),
-        _ => format!("{document_shape}\n         {standalone_shape}"),
+    let shapes = match single {
+        Some("comprehension") => document_shape,
+        Some(_) => standalone_shape.to_string(),
+        None if selected.iter().any(|Category| Category == "comprehension") => {
+            format!("{document_shape}\n         {standalone_shape}")
+        }
+        None => standalone_shape.to_string(),
     };
 
     format!(
@@ -792,7 +857,9 @@ fn Exercises_Block(Req: &Generate_Request, n: usize) -> String {
         - The category must describe what is really tested. Do not label a comprehension question\n\
            as \"grammar\" or \"vocabulary\", and do not dress a reading passage up as a grammar\n\
            exercise. A grammar item contains no document and asks about a form; a vocabulary item\n\
-           asks about a word; only comprehension items have a document.\n\
+           asks about a word; only comprehension items have a document. A gap sentence that gives\n\
+           the infinitive in brackets, or whose options are conjugated forms of one verb, is\n\
+           `conjugation` even when the underlying rule concerns agreement.\n\
         - `explanation`: 1-3 sentences giving the rule or the meaning that justifies the answer\n\
            and explaining why each distractor fails.\n\
          Level: {}.\n",
@@ -817,9 +884,56 @@ fn Category_Label(cat: &str, language: &str) -> String {
         "culture" => format!(
             "general knowledge about the countries where {language} is spoken (geography, arts, history, daily life…)"
         ),
-        _ => "an even mix of grammar, vocabulary, verb conjugation, reading comprehension and general knowledge"
-            .to_string(),
+        _ => "a mix of language skills".to_string(),
     }
+}
+
+/// Short name of a category, used when several are selected.
+fn Category_Name(Category: &str, language: &str) -> String {
+    match Category {
+        "conjugation" => "verb conjugation".to_string(),
+        "comprehension" => "reading comprehension".to_string(),
+        "culture" => format!("general knowledge about the countries where {language} is spoken"),
+        other => other.to_string(),
+    }
+}
+
+/// Prompt label for one or several categories.
+fn Categories_Label(Categories: &[String], language: &str) -> String {
+    if Categories.len() == 1 {
+        return Category_Label(&Categories[0], language);
+    }
+    Categories
+        .iter()
+        .map(|Category| Category_Name(Category, language))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Canonical ids of the categories a request asks for, in display order.
+/// An empty selection, or the old "mixed" value, means every category.
+fn Selected_Categories(Req: &Generate_Request) -> Vec<String> {
+    let mut Chosen: HashSet<&'static str> = HashSet::new();
+    let mut Every_Category = Req.categories.is_empty();
+    for Value in &Req.categories {
+        let Normalized = Deaccent(&Value.trim().to_lowercase());
+        if Normalized == "mixed" || Normalized == "mixte" {
+            Every_Category = true;
+        } else if let Some(Category) = Canonical_Category(Value) {
+            Chosen.insert(Category);
+        }
+    }
+    if Every_Category || Chosen.is_empty() {
+        return Category_Identifiers
+            .iter()
+            .map(|Value| Value.to_string())
+            .collect();
+    }
+    Category_Identifiers
+        .iter()
+        .filter(|Value| Chosen.contains(*Value))
+        .map(|Value| Value.to_string())
+        .collect()
 }
 
 fn Level_Label(level: &str) -> String {
@@ -844,6 +958,7 @@ fn Parse_Batch(text: &str, Req: &Generate_Request) -> Result<Vec<Question>, Stri
         .map_err(|e| format!("Unreadable answer from the model ({e})."))?;
 
     let exercises = Is_Exercises(Req);
+    let selected = Selected_Categories(Req);
     // In exercise style the notes are references; reproduced items are rejected.
     let bank = if exercises && Req.use_notes && !Req.notes.trim().is_empty() {
         Some(Reference_Bank(&Req.notes))
@@ -856,6 +971,15 @@ fn Parse_Batch(text: &str, Req: &Generate_Request) -> Result<Vec<Question>, Stri
     for r in raw.questions {
         match Convert(r, &Req.level, exercises) {
             Ok(q) => {
+                // An item outside the selected categories must never reach the test.
+                if !selected.contains(&q.category) {
+                    rejected += 1;
+                    continue;
+                }
+                if Passage_Too_Short(&q, Req.passage_lines.clamp(1, 100)) {
+                    rejected += 1;
+                    continue;
+                }
                 if bank.as_ref().is_some_and(|b| Copies_References(&q, b)) {
                     rejected += 1;
                     continue;
@@ -912,7 +1036,11 @@ fn Convert(raw: Raw_Question, requested_level: &str, exercises: bool) -> Result<
         .position(|(_, c)| *c)
         .ok_or("correct answer lost")?;
 
-    let category = Normalize_Category(raw.category.as_deref());
+    let mut category = Normalize_Category(raw.category.as_deref());
+    // Models often file a verb-form item under grammar; the shape is decisive.
+    if exercises && category == "grammar" && Has_Bracketed_Infinitive(&text) {
+        category = "conjugation".to_string();
+    }
     let level = Normalize_Level(raw.level.as_deref(), requested_level, &category);
     let passage = raw
         .passage
@@ -940,27 +1068,53 @@ fn Convert(raw: Raw_Question, requested_level: &str, exercises: bool) -> Result<
     })
 }
 
-fn Normalize_Category(raw: Option<&str>) -> String {
-    let n = Deaccent(&raw.unwrap_or_default().to_lowercase());
-    match n.trim() {
-        "grammar" | "grammaire" | "gramática" | "grammatik" | "grammatica" => "grammar",
+/// True when a stem is a gap sentence whose bracketed hint is an infinitive.
+fn Has_Bracketed_Infinitive(text: &str) -> bool {
+    if !text.contains('_') {
+        return false;
+    }
+    let Some(start) = text.find('(') else {
+        return false;
+    };
+    let rest = &text[start + 1..];
+    let Some(end) = rest.find(')') else {
+        return false;
+    };
+    let inside = rest[..end].trim().to_lowercase();
+    let word = inside.split_whitespace().last().unwrap_or("");
+    let word = word.trim_matches(|c: char| !c.is_alphabetic());
+    word.chars().count() >= 3
+        && ["ar", "er", "ir", "re", "oir", "en"]
+            .iter()
+            .any(|suffix| word.ends_with(suffix))
+}
+
+/// Canonical id of a category label, ignoring case, accents and the model's wording.
+fn Canonical_Category(raw: &str) -> Option<&'static str> {
+    let n = Deaccent(&raw.trim().to_lowercase());
+    match n.as_str() {
+        "grammar" | "grammaire" | "gramatica" | "grammatik" | "grammatica" => Some("grammar"),
         "vocabulary" | "vocabulaire" | "vocabulario" | "wortschatz" | "lessico" | "lexique" => {
-            "vocabulary"
+            Some("vocabulary")
         }
-        "conjugation" | "conjugaison" | "conjugación" | "konjugation" | "coniugazione" => {
-            "conjugation"
+        "conjugation" | "conjugaison" | "conjugacion" | "konjugation" | "coniugazione" => {
+            Some("conjugation")
         }
         "comprehension"
-        | "compréhension"
         | "comprehension ecrite"
         | "reading"
         | "reading comprehension"
-        | "lecture" => "comprehension",
+        | "lecture" => Some("comprehension"),
         "culture" | "culture generale" | "general culture" | "general knowledge"
-        | "civilisation" => "culture",
-        _ => "vocabulary",
+        | "civilisation" => Some("culture"),
+        _ => None,
     }
-    .to_string()
+}
+
+fn Normalize_Category(raw: Option<&str>) -> String {
+    Canonical_Category(raw.unwrap_or_default())
+        .unwrap_or("vocabulary")
+        .to_string()
 }
 
 fn Normalize_Level(raw: Option<&str>, requested: &str, category: &str) -> String {
@@ -1078,7 +1232,10 @@ mod Tests {
     fn Req() -> Generate_Request {
         Generate_Request {
             count: 8,
-            category: "grammar".into(),
+            categories: Category_Identifiers
+                .iter()
+                .map(|Value| Value.to_string())
+                .collect(),
             level: "B1".into(),
             language: "fr".into(),
             language_name: "French".into(),
@@ -1132,7 +1289,8 @@ mod Tests {
         assert!(p.contains("B1"));
         assert!(p.contains("DO NOT REPEAT"));
         assert!(p.contains("book"));
-        assert!(p.contains("about 3 lines"));
+        assert!(p.contains("about 3 printed lines"));
+        assert!(p.contains("roughly 36 words"));
 
         let retry = Build_Prompt(&r, 4, &[], true);
         assert!(retry.contains("your previous answer could not be used"));
@@ -1142,11 +1300,15 @@ mod Tests {
     fn Prompt_Uses_The_Requested_Passage_Length() {
         let mut r = Req();
         r.passage_lines = 1;
-        assert!(Build_Prompt(&r, 4, &[], false).contains("about 1 line."));
+        let one = Build_Prompt(&r, 4, &[], false);
+        assert!(one.contains("about 1 printed line"));
+        assert!(one.contains("roughly 12 words"));
         r.passage_lines = 7;
-        assert!(Build_Prompt(&r, 4, &[], false).contains("about 7 lines"));
+        let seven = Build_Prompt(&r, 4, &[], false);
+        assert!(seven.contains("about 7 printed lines"));
+        assert!(seven.contains("roughly 84 words"));
         r.passage_lines = 500;
-        assert!(Build_Prompt(&r, 4, &[], false).contains("about 100 lines"));
+        assert!(Build_Prompt(&r, 4, &[], false).contains("about 100 printed lines"));
     }
 
     #[test]
@@ -1154,7 +1316,7 @@ mod Tests {
         let mut r = Req();
         r.language = "de".into();
         r.language_name = "German".into();
-        r.category = "culture".into();
+        r.categories = vec!["culture".into()];
         r.level = "tous".into();
         let p = Build_Prompt(&r, 8, &[], false);
         assert!(p.contains("in German"));
@@ -1165,7 +1327,7 @@ mod Tests {
         let mut english = Req();
         english.language = "en".into();
         english.language_name = "English".into();
-        english.category = "culture".into();
+        english.categories = vec!["culture".into()];
         let english_prompt = Build_Prompt(&english, 8, &[], false);
         assert!(english_prompt.contains("where English is spoken"));
     }
@@ -1174,8 +1336,10 @@ mod Tests {
     fn Category_And_Level_Labels() {
         let en = "English";
         assert!(Category_Label("comprehension", en).contains("passage"));
-        assert!(Category_Label("other", en).contains("mix"));
+        assert!(Category_Label("grammar", en).contains("only"));
         assert!(Category_Label("culture", en).contains("where English is spoken"));
+        let several = Categories_Label(&["grammar".into(), "vocabulary".into()], en);
+        assert!(several.contains("grammar") && several.contains("vocabulary"));
         assert!(Level_Label("C2").contains("C2"));
         assert!(Level_Label("tous").contains("A1-A2"));
     }
@@ -1189,9 +1353,17 @@ mod Tests {
         assert!(p.contains("SOURCE MATERIAL"));
         assert!(p.contains("faire la grasse matinée"));
         assert!(p.contains("never invent content absent"));
-        // the category selector is overridden in notes mode
-        assert!(!p.contains("Category: an even mix"));
-        assert!(p.contains("Category: derived from the source material"));
+        // the category selector still applies in notes mode
+        r.categories = vec!["grammar".into()];
+        let p = Build_Prompt(&r, 6, &[], false);
+        assert!(p.contains("Category: grammar only"));
+        assert!(p.contains("Skip any note that cannot produce the requested category"));
+
+        // Several categories are named in the same header.
+        let mut several = r.clone();
+        several.categories = vec!["grammar".into(), "vocabulary".into()];
+        let p = Build_Prompt(&several, 6, &[], false);
+        assert!(p.contains("Categories: grammar, vocabulary."));
 
         // notes are sent in full, without any character cap.
         let mut big = r.clone();
@@ -1201,11 +1373,16 @@ mod Tests {
             p.contains(&"x".repeat(80_000)),
             "the whole notes text is kept"
         );
-        assert!(!p.contains('…'), "nothing is replaced with an ellipsis");
+        let material = p.find("SOURCE MATERIAL").expect("material block present");
+        assert!(
+            !p[material..].contains('…'),
+            "the notes are not replaced with an ellipsis"
+        );
 
         // use_notes with empty notes falls back to the category line.
         let mut empty = Req();
         empty.use_notes = true;
+        empty.categories = vec!["grammar".into()];
         empty.notes = "   ".into();
         let p = Build_Prompt(&empty, 6, &[], false);
         assert!(!p.contains("SOURCE MATERIAL"));
@@ -1216,7 +1393,6 @@ mod Tests {
     fn Exercises_Prompt_Mixes_Document_And_Standalone_Exercises() {
         let mut r = Req();
         r.style = "exercises".into();
-        r.category = "mixed".into();
         let p = Build_Prompt(&r, 5, &[], false);
         assert!(p.contains("exercise-style items"));
         assert!(p.contains("SEPARATE exercises of different kinds"));
@@ -1224,7 +1400,8 @@ mod Tests {
         assert!(p.contains("B) STANDALONE ITEM"));
         assert!(p.contains("ALWAYS an empty string"));
         assert!(p.contains("follows this order"));
-        assert!(p.contains("comprehension, grammar, vocabulary, conjugation"));
+        assert!(p.contains("comprehension, grammar, vocabulary, grammar, conjugation"));
+        assert!(p.contains("one item in eight"));
         assert!(p.contains("conjugation:"));
         assert!(p.contains("natural spoken language"));
         // No material pasted: no reference list and no source-material block.
@@ -1260,10 +1437,38 @@ mod Tests {
         ] {
             let mut r = Req();
             r.style = "exercises".into();
-            r.category = cat.into();
+            r.categories = vec![cat.into()];
             let p = Build_Prompt(&r, 3, &[], false);
             assert!(p.contains(needle), "{cat}: {p}");
         }
+    }
+
+    #[test]
+    fn Exercises_Plan_Uses_Exactly_The_Selected_Categories() {
+        let mut r = Req();
+        r.style = "exercises".into();
+        r.categories = vec!["grammar".into(), "vocabulary".into()];
+        let p = Build_Prompt(&r, 4, &[], false);
+        assert!(p.contains(
+            "follows this order, one per question: grammar, vocabulary, grammar, vocabulary"
+        ));
+        assert!(p.contains("- grammar: tests ONE grammar point"));
+        assert!(p.contains("- vocabulary: tests ONE word"));
+        assert!(!p.contains("- comprehension:"));
+        assert!(!p.contains("A) COMPREHENSION ITEM"));
+
+        // The old "mixed" value still means every category.
+        r.categories = vec!["mixed".into()];
+        assert_eq!(Selected_Categories(&r).len(), Category_Identifiers.len());
+    }
+
+    #[test]
+    fn Items_Outside_The_Selection_Are_Rejected() {
+        let mut r = Req();
+        r.categories = vec!["grammar".into()];
+        let qs = Parse_Batch(Sample_Json(), &r).expect("rejections are not a parse error");
+        assert_eq!(qs.len(), 1);
+        assert_eq!(qs[0].category, "grammar");
     }
 
     #[test]
@@ -1271,7 +1476,7 @@ mod Tests {
         for cat in ["grammar", "vocabulary", "conjugation", "culture"] {
             let mut r = Req();
             r.style = "exercises".into();
-            r.category = cat.into();
+            r.categories = vec![cat.into()];
             let p = Build_Prompt(&r, 3, &[], false);
             assert!(p.contains("STANDALONE ITEM"), "{cat}: no standalone shape");
             assert!(
@@ -1284,7 +1489,7 @@ mod Tests {
         // Only comprehension items are built on a document.
         let mut r = Req();
         r.style = "exercises".into();
-        r.category = "comprehension".into();
+        r.categories = vec!["comprehension".into()];
         let p = Build_Prompt(&r, 3, &[], false);
         assert!(p.contains("A) COMPREHENSION ITEM"));
         assert!(!p.contains("B) STANDALONE ITEM"));
@@ -1515,6 +1720,26 @@ mod Tests {
     }
 
     #[test]
+    fn Passages_Far_Shorter_Than_The_Requested_Length_Are_Rejected() {
+        let mut r = Req();
+        r.style = "exercises".into();
+        r.categories = vec!["comprehension".into()];
+        r.passage_lines = 100;
+        let item = r#"{"questions":[{"category":"comprehension","level":"B1",
+            "passage":"Loin d'être un simple gadget, la généralisation du travail à distance rebat les cartes de notre rapport à l'emploi et transforme nos entreprises.",
+            "text":"Que provoque la généralisation du travail à distance ?",
+            "options":["Une mutation profonde","Une baisse des salaires","Une hausse du chômage","Un retour au bureau"],
+            "correct_index":0,"explanation":"Le texte parle d'une profonde mutation."}]}"#;
+        let qs = Parse_Batch(item, &r).expect("rejections are not a parse error");
+        assert!(qs.is_empty(), "a 25-word passage is not 100 lines");
+
+        // A short request keeps accepting passages of the usual size.
+        r.passage_lines = 3;
+        let qs = Parse_Batch(item, &r).expect("a 3-line passage is accepted");
+        assert_eq!(qs.len(), 1);
+    }
+
+    #[test]
     fn Exercises_Items_Keep_Their_Shape() {
         let mk = |category: &str, passage: Option<&str>| Raw_Question {
             category: Some(category.into()),
@@ -1541,6 +1766,35 @@ mod Tests {
 
         // Classic style keeps accepting both shapes.
         assert!(Convert(mk("grammar", Some(doc)), "B1", false).is_ok());
+    }
+
+    #[test]
+    fn Verb_Form_Items_Labelled_Grammar_Are_Reclassified() {
+        let mk = |text: &str| Raw_Question {
+            category: Some("grammar".into()),
+            level: Some("B1".into()),
+            passage: None,
+            text: Some(text.into()),
+            options: vec![
+                "allais".into(),
+                "allait".into(),
+                "allé".into(),
+                "aller".into(),
+            ],
+            correct_index: Some(1),
+            explanation: Some("Le passé composé convient ici.".into()),
+        };
+
+        let q = Convert(mk("Hier, elle (aller) ___ au marché."), "B1", true).unwrap();
+        assert_eq!(q.category, "conjugation");
+
+        // A gap sentence without an infinitive hint keeps its grammar label.
+        let q = Convert(mk("Il ___ au marché chaque matin."), "B1", true).unwrap();
+        assert_eq!(q.category, "grammar");
+
+        // Classic style is left alone: labels there are descriptive only.
+        let q = Convert(mk("Hier, elle (aller) ___ au marché."), "B1", false).unwrap();
+        assert_eq!(q.category, "grammar");
     }
 
     // ── dedup / shuffle ──
@@ -1671,7 +1925,7 @@ mod Tests {
         let cancel = AtomicBool::new(false);
         let Req = Generate_Request {
             count: n as u32,
-            category: "mixed".into(),
+            categories: Vec::new(),
             level: "tous".into(),
             language: "fr".into(),
             language_name: "French".into(),
