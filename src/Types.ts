@@ -9,7 +9,8 @@ export interface Settings {
   baseUniformResourceLocators: Record<string, string>;
   models: Record<string, string>;
   count: number;
-  category: string;
+  // Question categories the test may use; at least one is always selected.
+  categories: string[];
   style: string;
   level: string;
   timed: boolean;
@@ -39,7 +40,7 @@ export interface Provider_Configuration {
 
 export interface Generate_Request {
   count: number;
-  category: string;
+  categories: string[];
   style: string;
   level: string;
   passageLines: number;

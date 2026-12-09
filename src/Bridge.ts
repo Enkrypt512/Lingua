@@ -16,6 +16,15 @@ export let Is_Tauri_Application = Boolean(
 
 export let Provider_Identifiers: string[] = ["gemini", "openai", "anthropic", "ollama"];
 
+/** Every selectable question category, in display order. */
+export let Category_Identifiers: string[] = [
+  "grammar",
+  "vocabulary",
+  "conjugation",
+  "comprehension",
+  "culture",
+];
+
 export let Default_Settings: Settings = {
   userInterfaceLanguage: "en",
   language: "en",
@@ -25,7 +34,7 @@ export let Default_Settings: Settings = {
   baseUniformResourceLocators: {},
   models: {},
   count: 20,
-  category: "mixed",
+  categories: [...Category_Identifiers],
   style: "exercises",
   level: "tous",
   timed: false,
@@ -38,11 +47,33 @@ export let Default_Settings: Settings = {
 let Local_Storage_Key = "lingua-settings";
 
 let Legacy_Categories: Record<string, string> = {
-  mixte: "mixed",
   grammaire: "grammar",
   vocabulaire: "vocabulary",
   conjugaison: "conjugation",
+  comprehension: "comprehension",
+  culture: "culture",
 };
+
+/**
+ * Reads the category selection, accepting the old single `category` field and the French
+ * identifiers of the first release. "Mixed" no longer exists, so it means every category.
+ */
+function Normalize_Categories(Raw_Categories: unknown, Legacy_Category: unknown): string[] {
+  let Values: string[] = Array.isArray(Raw_Categories)
+    ? Raw_Categories.filter((Value): Value is string => typeof Value === "string")
+    : [];
+  if (!Values.length && typeof Legacy_Category === "string") Values = [Legacy_Category];
+  if (Values.some((Value) => Value === "mixed" || Value === "mixte")) {
+    return [...Category_Identifiers];
+  }
+  let Chosen = new Set(
+    Values.map((Value) => Legacy_Categories[Value] || Value).filter((Value) =>
+      Category_Identifiers.includes(Value)
+    )
+  );
+  if (!Chosen.size) return [...Category_Identifiers];
+  return Category_Identifiers.filter((Value) => Chosen.has(Value));
+}
 
 /** Fills defaults, converts the old single-field formats and maps old category identifiers. */
 export function Normalize_Settings(Raw_Settings: Record<string, unknown> | null | undefined): Settings {
@@ -51,8 +82,11 @@ export function Normalize_Settings(Raw_Settings: Record<string, unknown> | null 
   Settings_Value.baseUniformResourceLocators = { ...(Settings_Value.baseUniformResourceLocators || {}) };
   Settings_Value.models = { ...(Settings_Value.models || {}) };
 
-  Settings_Value.category =
-    Legacy_Categories[Settings_Value.category] || Settings_Value.category || "mixed";
+  Settings_Value.categories = Normalize_Categories(
+    (Raw_Settings as Record<string, unknown> | null | undefined)?.categories,
+    (Raw_Settings as Record<string, unknown> | null | undefined)?.category
+  );
+  delete (Settings_Value as unknown as Record<string, unknown>).category;
   if (Settings_Value.style !== "classic" && Settings_Value.style !== "exercises") {
     Settings_Value.style = "exercises";
   }
@@ -100,7 +134,7 @@ export async function Load_Settings(): Promise<Settings> {
     return Normalize_Settings(null);
   }
   try {
-    let Settings_Value = await Tauri_Global.core.invoke("load_settings");
+    let Settings_Value = await Tauri_Global.core.invoke("Load_Settings");
     return Normalize_Settings(Settings_Value || {});
   } catch {
     return Normalize_Settings(null);
@@ -116,7 +150,7 @@ export async function Save_Settings(Settings_Value: Settings): Promise<void> {
     }
     return;
   }
-  await Tauri_Global.core.invoke("save_settings", { value: Settings_Value });
+  await Tauri_Global.core.invoke("Save_Settings", { value: Settings_Value });
 }
 
 /** Generates the whole test and reports progress through `On_Progress`. */
@@ -132,7 +166,7 @@ export async function Generate_Test(
       }
     );
     try {
-      return await Tauri_Global.core.invoke("generate_test", { req: Request });
+      return await Tauri_Global.core.invoke("Generate_Test", { req: Request });
     } finally {
       try {
         Stop_Listening();
@@ -146,7 +180,7 @@ export async function Generate_Test(
 
 export function Cancel_Generation(): void {
   if (Is_Tauri_Application) {
-    Tauri_Global.core.invoke("cancel_generation").catch(() => {});
+    Tauri_Global.core.invoke("Cancel_Generation").catch(() => {});
   } else {
     Simulated_Is_Cancelled = true;
   }
@@ -190,8 +224,9 @@ async function Simulated_Generate(
     ...Question,
     options: [...Question.options],
   }));
-  if (Request.category && Request.category !== "mixed") {
-    let Filtered = Pool.filter((Question) => Question.category === Request.category);
+  let Selected_Categories = Array.isArray(Request.categories) ? Request.categories : [];
+  if (Selected_Categories.length && Selected_Categories.length < Category_Identifiers.length) {
+    let Filtered = Pool.filter((Question) => Selected_Categories.includes(Question.category));
     if (Filtered.length) Pool = Filtered;
   }
   if (Request.level && Request.level !== "tous") {

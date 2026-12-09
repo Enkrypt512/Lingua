@@ -1,6 +1,7 @@
 // Lingua: setup, generation, quiz and results screens, driven by Translate() and the selected provider.
 
 import {
+  Category_Identifiers,
   Default_Settings,
   Error_Text,
   Generate_Test,
@@ -37,7 +38,6 @@ let Select_All = <Element_Type extends Element = HTMLElement>(
 let Letters = ["A", "B", "C", "D"];
 
 let Category_Keys: Record<string, string> = {
-  mixed: "Category.Mixed",
   grammar: "Category.Grammar",
   vocabulary: "Category.Vocabulary",
   conjugation: "Category.Conjugation",
@@ -117,7 +117,7 @@ function Format_Time(Milliseconds: number): string {
 interface Application_State {
   view: string;
   settings: Settings;
-  category: string;
+  categories: string[];
   style: string;
   minutesTouched: boolean;
   questions: Question[];
@@ -133,8 +133,8 @@ interface Application_State {
 
 let State: Application_State = {
   view: "setup",
-  settings: { ...Default_Settings },
-  category: "mixed",
+  settings: { ...Default_Settings, categories: [...Default_Settings.categories] },
+  categories: [...Category_Identifiers],
   style: "exercises",
   minutesTouched: false,
   questions: [],
@@ -170,11 +170,24 @@ function Set_View(Name) {
   );
 }
 
-function Set_Category(Value) {
-  State.category = Value;
+/** Applies a category selection; an empty selection falls back to every category. */
+function Set_Categories(Values: string[]) {
+  let Chosen = [...new Set(Values.filter((Value) => Category_Identifiers.includes(Value)))];
+  State.categories = Chosen.length ? Chosen : [...Category_Identifiers];
   Select_All("#categoryChips .chip").forEach((Choice) =>
-    Choice.classList.toggle("active", Choice.dataset.value === Value)
+    Choice.classList.toggle("active", State.categories.includes(Choice.dataset.value))
   );
+}
+
+/** Toggles one category, keeping at least one selected at all times. */
+function Toggle_Category(Value: string) {
+  if (!Category_Identifiers.includes(Value)) return;
+  if (State.categories.includes(Value)) {
+    if (State.categories.length === 1) return;
+    Set_Categories(State.categories.filter((Entry) => Entry !== Value));
+  } else {
+    Set_Categories([...State.categories, Value]);
+  }
 }
 
 function Set_Style(Value) {
@@ -233,7 +246,7 @@ function Write_Form(Settings_Value) {
   Elements.count.value = Clamp_Integer(Settings_Value.count, 1, 100, 20);
   Elements.timed.checked = !!Settings_Value.timed;
   Elements.minutes.value = Clamp_Integer(Settings_Value.minutes, 1, 180, Clamp_Integer(Settings_Value.count, 1, 100, 20));
-  Set_Category(Settings_Value.category || "mixed");
+  Set_Categories(Settings_Value.categories || []);
   Select_All("#providerChips .chip").forEach((Choice) =>
     Choice.classList.toggle("active", Choice.dataset.value === (Settings_Value.provider || "gemini"))
   );
@@ -280,7 +293,7 @@ function Read_Form() {
     baseUniformResourceLocators: Base_Uniform_Resource_Locators,
     models: Models,
     count: Count,
-    category: State.category,
+    categories: [...State.categories],
     level: Elements.level.value,
     timed: Elements.timed.checked,
     minutes: Elements.timed.checked ? Minutes : 0,
@@ -301,15 +314,11 @@ function Sync_Timed_User_Interface() {
   }
 }
 
-/** Notes mode: show the textarea/file loader and ignore the category chips. */
+/** Notes mode: show the textarea and file loader; the category filter still applies. */
 function Sync_Notes_User_Interface() {
   let Is_On = Elements.notesMode.checked;
   Elements.notesBlock.hidden = !Is_On;
-  Elements.notesCatNote.hidden = !Is_On;
-  Select_All<HTMLButtonElement>("#categoryChips .chip").forEach((Choice) => {
-    Choice.disabled = Is_On;
-  });
-  if (Is_On) Set_Category("mixed");
+  Elements.notesCatNote.hidden = true;
   if (!Is_On) Elements.notesFileInfo.textContent = "";
   Sync_Style_User_Interface();
 }
@@ -370,7 +379,7 @@ async function Start_Test() {
     let Questions = await Generate_Test(
       {
         count: Settings_Value.count,
-        category: Settings_Value.category,
+        categories: Settings_Value.categories,
         style: Settings_Value.style,
         level: Settings_Value.level,
         passageLines: Settings_Value.passageLines,
@@ -693,7 +702,7 @@ function Render_Results() {
   Elements.scoreSub.textContent = Translate("Score_Subtitle", {
     pct: Result_Value.pct,
     n: Number_Value,
-    cat: Category_Label(State.settings.category),
+    cat: State.settings.categories.map(Category_Label).join(" + "),
   });
 
   Elements.statRow.replaceChildren(
@@ -872,7 +881,7 @@ function About_Content() {
         { href: "https://aistudio.google.com/apikey", id: "aboutLink" },
         Translate("Get_Application_Programming_Interface_Key")
       ),
-      ` · version 0.2`
+      ` · version 1.1.0`
     )
   );
 }
@@ -1035,10 +1044,10 @@ function Bind() {
     })
   );
 
-  // categories
+  // categories: any number may be active
   Select_All("#categoryChips .chip").forEach((Choice) =>
     Choice.addEventListener("click", () => {
-      Set_Category(Choice.dataset.value);
+      Toggle_Category(Choice.dataset.value);
       Persist();
     })
   );
@@ -1160,7 +1169,12 @@ function Bind() {
 }
 
 async function Initialize() {
-  await Load_Locales();
+  try {
+    await Load_Locales();
+  } catch (Error) {
+    // Keep the form usable (provider, model, languages, saved key) if a translation file is unavailable.
+    console.error("Could not load the interface translations.", Error);
+  }
   Bind();
   let Saved = await Load_Settings();
   State.settings = Saved;

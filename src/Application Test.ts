@@ -87,7 +87,15 @@ await import(pathToFileURL(`${Source_Directory}/Application.ts`).href);
 await Wait_For(() => Select("#language").options.length > 0, 10000, "language list");
 Assert(!Select("#view-setup").hidden, "the setup screen is shown");
 Assert(Select("#applicationProgrammingInterfaceKey").type === "password", "the application programming interface key is masked by default");
-Assert(Select_All("#categoryChips .chip").length === 6, "6 category chips present");
+Assert(Select_All("#categoryChips .chip").length === 5, "5 category chips present");
+Assert(
+  Select_All("#categoryChips .chip").every((Choice) => Choice.classList.contains("active")),
+  "every category is selected by default"
+);
+Assert(
+  !Select_All("#categoryChips .chip").some((Choice) => Choice.dataset.value === "mixed"),
+  "there is no Mixed option"
+);
 Assert(Select_All("#countPresets .chip").length === 4, "4 count presets present");
 Assert(Select_All("#providerChips .chip").length === 4, "4 provider chips present");
 Assert(Select("#language").options.length >= 30, `${Select("#language").options.length} test languages proposed`);
@@ -117,9 +125,27 @@ Assert(Select("#applicationProgrammingInterfaceKey").type === "text", "the eye b
 Select("#toggleKey").click();
 
 let Grammar_Chip = Select_All("#categoryChips .chip").find((Choice) => Choice.dataset.value === "grammar");
+let Vocabulary_Chip = Select_All("#categoryChips .chip").find((Choice) => Choice.dataset.value === "vocabulary");
 Grammar_Chip.click();
-Assert(Grammar_Chip.classList.contains("active"), "the Grammar chip becomes active");
-Select_All("#categoryChips .chip").find((Choice) => Choice.dataset.value === "mixed").click();
+Assert(!Grammar_Chip.classList.contains("active"), "a category can be removed");
+Assert(Vocabulary_Chip.classList.contains("active"), "the other categories stay active");
+
+// Only one category left: it cannot be removed, and a second one can be added back.
+for (let Value of ["conjugation", "comprehension", "culture"]) {
+  Select_All("#categoryChips .chip").find((Choice) => Choice.dataset.value === Value).click();
+}
+Assert(
+  Select_All("#categoryChips .chip.active").length === 1 &&
+    Vocabulary_Chip.classList.contains("active"),
+  "one category is left"
+);
+Vocabulary_Chip.click();
+Assert(Vocabulary_Chip.classList.contains("active"), "the last category cannot be removed");
+Grammar_Chip.click();
+Assert(
+  Select_All("#categoryChips .chip.active").length === 2,
+  "two categories can be active at once"
+);
 
 Select_All("#countPresets .chip").find((Choice) => Choice.dataset.count === "20").click();
 Assert(Select("#count").value === "20", "the 20 preset updates the field");
@@ -256,7 +282,7 @@ Select("#newTestBtn").click();
 Assert(!Select("#view-setup").hidden, "« Nouveau test » returns to the configuration");
 Assert(Select("#applicationProgrammingInterfaceKey").value === "test-key", "the typed key is kept in the form");
 Assert(Number(Select("#count").value) > 0, "the question count is kept");
-Assert(Select_All("#categoryChips .chip.active").length === 1, "a category stays selected");
+Assert(Select_All("#categoryChips .chip.active").length === 2, "the categories stay selected");
 
 // ── 7. confirmation before abandoning ────────────────────────────────
 console.log("\n7. abandon with unanswered questions");
@@ -390,10 +416,10 @@ Select("#notesMode").dispatchEvent(new Browser_Window.Event("change", { bubbles:
 await Sleep(20);
 Assert(!Select("#notesBlock").hidden, "enabling the notes switch shows the textarea");
 Assert(
-  Select_All("#categoryChips .chip").every((Choice) => Choice.disabled),
-  "the category chips are disabled in notes mode"
+  Select_All("#categoryChips .chip").every((Choice) => !Choice.disabled),
+  "the category chips stay enabled in notes mode"
 );
-Assert(!Select("#notesCatNote").hidden, "the notes category notice is shown");
+Assert(Select("#notesCatNote").hidden, "the ignored-category notice is hidden");
 Assert(
   !Select("#notesStyleNote").hidden,
   "Exercises style explains the notes are style references"
@@ -405,7 +431,15 @@ await Sleep(20);
 Stored_Settings = JSON.parse(localStorage.getItem("lingua-settings"));
 Assert(Stored_Settings.useNotes === true, "the notes mode is persisted");
 Assert(Stored_Settings.notes.includes("grasse matinée"), "the notes text is persisted");
-Assert(Stored_Settings.category === "mixed", "notes mode resets the category to mixed");
+
+// The category filter still applies with notes on.
+Stored_Settings = JSON.parse(localStorage.getItem("lingua-settings"));
+Assert(
+  Array.isArray(Stored_Settings.categories) &&
+    Stored_Settings.categories.includes("vocabulary") &&
+    Stored_Settings.categories.includes("grammar"),
+  "notes mode keeps the chosen categories"
+);
 
 // Notes are unlimited: nothing is truncated.
 Select("#notesText").value = "x".repeat(90000) + "fin";
